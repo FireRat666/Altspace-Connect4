@@ -488,6 +488,7 @@
                 resetFreely: () => !!state.game.winner || state.game.board.every(r => r.every(c => c === 0)),
                 reset: () => { state.game.reset(); syncState(); },
                 getState: () => state.game.getState(),
+                ai: { levels: ['easy', 'medium', 'hard'], play: playAI },
                 position: [0, 0.95, 0],
                 scale: 0.12
             });
@@ -606,6 +607,148 @@
             return piece;
         }
     
+        // --- AI ---
+        // Picks a column for `side` (1 or 2). board[row][col], row 0 is the bottom. Returns a column or null.
+        //   easy: takes a win most of the time, otherwise a random column leaning to the middle
+        //   medium: looks 4 moves ahead
+        //   hard: looks as far ahead as it can in about 0.7 seconds (usually 8+ moves)
+        const Connect4AI = (() => {
+            const ROWS = 6, COLS = 7;
+            const ORDER = [3, 2, 4, 1, 5, 0, 6]; // middle columns first: better moves, faster search
+            const open = (b, c) => b[ROWS - 1][c] === 0;
+            const drop = (b, c, side) => { for (let r = 0; r < ROWS; r++) if (b[r][c] === 0) { b[r][c] = side; return r; } return -1; };
+            const wins = (b, r, c) => {
+                const side = b[r][c];
+                for (const [dr, dc] of [[0, 1], [1, 0], [1, 1], [1, -1]]) {
+                    let n = 1;
+                    for (const k of [1, -1]) {
+                        let rr = r + dr * k, cc = c + dc * k;
+                        while (rr >= 0 && rr < ROWS && cc >= 0 && cc < COLS && b[rr][cc] === side) { n++; rr += dr * k; cc += dc * k; }
+                    }
+                    if (n >= 4) return true;
+                }
+                return false;
+            };
+            // Every line of 4 that the opponent hasn't blocked scores for its owner, plus the centre column.
+            // A line of 3 whose gap can't be filled yet is a lasting threat, worth more on the rows its
+            // owner can expect to claim at the end (player 1 the odd rows from the bottom, player 2 the even).
+            const evaluate = (b, side) => {
+                const other = side === 1 ? 2 : 1;
+                let score = 0;
+                for (let r = 0; r < ROWS; r++) { if (b[r][3] === side) score += 3; else if (b[r][3] === other) score -= 3; }
+                for (let r = 0; r < ROWS; r++) for (let c = 0; c < COLS; c++) {
+                    for (const [dr, dc] of [[0, 1], [1, 0], [1, 1], [-1, 1]]) {
+                        const er = r + dr * 3, ec = c + dc * 3;
+                        if (er < 0 || er >= ROWS || ec >= COLS) continue;
+                        let n1 = 0, n2 = 0, gr = -1, gc = -1;
+                        for (let k = 0; k < 4; k++) {
+                            const rr = r + dr * k, cc = c + dc * k, v = b[rr][cc];
+                            if (v === 1) n1++; else if (v === 2) n2++; else { gr = rr; gc = cc; }
+                        }
+                        if (n1 && n2) continue;
+                        const owner = n1 ? 1 : 2, n = n1 || n2;
+                        let w = 0;
+                        if (n === 2) w = 2;
+                        else if (n === 3) {
+                            w = 5;
+                            if (gr > 0 && b[gr - 1][gc] === 0) w += (gr % 2 === (owner === 1 ? 0 : 1)) ? 14 : 6;
+                        }
+                        score += owner === side ? w : -w;
+                    }
+                }
+                return score;
+            };
+            const WIN = 100000;
+            let deadline = Infinity, timedOut = false, nodes = 0;
+            // Negamax with alpha-beta: score for `side`, who is to move.
+            const search = (b, side, depth, alpha, beta, ply) => {
+                if ((++nodes & 1023) === 0 && Date.now() > deadline) { timedOut = true; return 0; }
+                const other = side === 1 ? 2 : 1;
+                let any = false;
+                for (const c of ORDER) {
+                    if (!open(b, c)) continue;
+                    any = true;
+                    const r = drop(b, c, side);
+                    const won = wins(b, r, c);
+                    b[r][c] = 0;
+                    if (won) return WIN - ply;
+                }
+                if (!any) return 0; // draw
+                if (depth === 0) return evaluate(b, side);
+                let best = -Infinity;
+                for (const c of ORDER) {
+                    if (!open(b, c)) continue;
+                    const r = drop(b, c, side);
+                    const v = -search(b, other, depth - 1, -beta, -alpha, ply + 1);
+                    b[r][c] = 0;
+                    if (timedOut) return 0;
+                    if (v > best) best = v;
+                    if (v > alpha) alpha = v;
+                    if (alpha >= beta) break;
+                }
+                return best;
+            };
+            const rootSearch = (b, side, depth) => {
+                const other = side === 1 ? 2 : 1;
+                let best = -Infinity, bestCols = [];
+                for (const c of ORDER) {
+                    if (!open(b, c)) continue;
+                    const r = drop(b, c, side);
+                    const v = wins(b, r, c) ? WIN : -search(b, other, depth - 1, -Infinity, Infinity, 1);
+                    b[r][c] = 0;
+                    if (timedOut) return null;
+                    if (v > best) { best = v; bestCols = [c]; } else if (v === best) bestCols.push(c);
+                }
+                return { best, cols: bestCols };
+            };
+            const pick = list => list.length ? list[Math.floor(Math.random() * list.length)] : null;
+            return {
+                choose(board, side, level) {
+                    const b = board.map(r => [...r]);
+                    const legal = ORDER.filter(c => open(b, c));
+                    if (!legal.length) return null;
+                    deadline = Infinity; timedOut = false;
+                    if (level === 'easy') {
+                        const winning = legal.filter(c => { const r = drop(b, c, side); const w = wins(b, r, c); b[r][c] = 0; return w; });
+                        if (winning.length && Math.random() < 0.7) return winning[0];
+                        const weighted = legal.flatMap(c => Array(4 - Math.abs(3 - c)).fill(c));
+                        return pick(weighted);
+                    }
+                    if (level === 'medium') return pick(rootSearch(b, side, 4).cols);
+                    // hard: deeper and deeper until time runs out; keep the last finished answer
+                    // If it finds it is lost against perfect play, it keeps the answer from before it saw
+                    // that (the move that looked best), which sets more traps than dragging the game out.
+                    deadline = Date.now() + 700;
+                    let answer = rootSearch(b, side, 4);
+                    let hopeful = answer.best > -WIN / 2 ? answer : null;
+                    for (let depth = 5; depth <= 42; depth++) {
+                        const r = rootSearch(b, side, depth);
+                        if (!r) break;
+                        answer = r;
+                        if (r.best > -WIN / 2) hopeful = r;
+                        if (Math.abs(r.best) > WIN / 2) break; // a forced win or loss is found
+                    }
+                    deadline = Infinity; timedOut = false;
+                    if (answer.best < -WIN / 2 && hopeful) {
+                        return pick(hopeful.cols);
+                    }
+                    return pick(answer.cols);
+                }
+            };
+        })();
+
+        // Makes and syncs the AI's move for `side`, as a click would.
+        function playAI(side, level) {
+            const g = state.game;
+            if (g.winner || g.gameOver || g.currentPlayer !== side) return;
+            const col = Connect4AI.choose(g.board, side, level);
+            const next = col !== null && g.simulateDrop(col);
+            if (!next) return;
+            const data = stampMove(next, side);
+            data.lastMove.uid = 'ai'; // not the driver's own move, so their turn cooldown doesn't apply
+            syncState(data);
+        }
+
         function handleColumnClick(col) {
             if (state.game.winner) return;
             if (state.isSyncing) {
@@ -1023,8 +1166,16 @@
         //   getState(): the game's current state object, used when only the seats change,
         //   buttons: [{ text, color, onClick }]   extra buttons beside Reset,
         //   position: [x, y, z] default panel position relative to the root,
-        //   scale: default panel scale (multiplied by config.scoreboardScale)
+        //   scale: default panel scale (multiplied by config.scoreboardScale),
+        //   ai: { levels: ['easy', ...], play(side, level) }   optional computer player (see below)
         // }
+        //
+        // AI: with `ai` set, the panel gets a VS AI button that puts a computer player in a free seat and
+        // then cycles its level (the last level turns it off). The AI's seat is { uid: 'ai', ai: level }
+        // in the synced seats, so everyone sees it. Exactly one client plays for it: the human seated
+        // opposite, or the lowest uid in the space when nobody is seated. That client calls
+        // ai.play(side, level) on the AI's turn, which makes and syncs a move like a click would. Anyone
+        // can click the AI's seat to take it over.
         function createGamePanel(opts) {
             const scene = BS.BanterScene.GetInstance();
             const P = { seats: {}, lastActionTime: 0, data: null, ui: null, building: null, culled: false, notice: '', noticeTimer: null };
@@ -1034,10 +1185,12 @@
                 const u = scene.localUser;
                 return u && u.uid !== undefined ? { uid: String(u.uid), name: u.name || 'Player' } : null;
             };
-            const present = uid => !!uid && ((scene.localUser && String(scene.localUser.uid) === String(uid)) || !!(scene.users && scene.users[uid]));
+            const AI_UID = 'ai';
+            const isAI = side => !!(P.seats[side] && P.seats[side].ai);
+            const present = uid => !!uid && (String(uid) === AI_UID || (scene.localUser && String(scene.localUser.uid) === String(uid)) || !!(scene.users && scene.users[uid]));
             // Idle: it is that side's turn and nothing has happened for lockTimeout seconds.
             const idle = side => {
-                if (!(config.lockTimeout > 0) || opts.turn() !== side || !P.lastActionTime) return false;
+                if (!(config.lockTimeout > 0) || isAI(side) || opts.turn() !== side || !P.lastActionTime) return false;
                 return Date.now() - P.lastActionTime > config.lockTimeout * 1000;
             };
             const free = side => { const s = P.seats[side]; return !s || !present(s.uid) || idle(side); };
@@ -1064,6 +1217,7 @@
                 P.seats = (data && data.seats) || {};
                 P.lastActionTime = (data && data.lastActionTime) || 0;
                 update();
+                checkAI();
             }
             function writeSeats(seats) {
                 P.seats = seats;
@@ -1079,6 +1233,10 @@
             function mayMove(side) {
                 const seat = P.seats[side];
                 if (!seat) return true;
+                if (seat.ai) {
+                    notice("The AI is thinking...");
+                    return false;
+                }
                 const m = me();
                 if (m && String(seat.uid) === m.uid) return true;
                 if (m && free(side)) {
@@ -1094,7 +1252,7 @@
             }
             function mayReset() {
                 if (opts.resetFreely()) return true;
-                const claimed = opts.sides.filter(s => P.seats[s.id]);
+                const claimed = opts.sides.filter(s => P.seats[s.id] && !P.seats[s.id].ai);
                 if (claimed.length === 0) return true;
                 const m = me();
                 if (m && claimed.some(s => String(P.seats[s.id].uid) === m.uid)) return true;
@@ -1111,11 +1269,11 @@
                 if (seat && String(seat.uid) === m.uid) {
                     writeSeats({ ...P.seats, [side]: null });
                     notice(`You left ${label}`);
-                } else if (!seat || free(side)) {
+                } else if (!seat || seat.ai || free(side)) {
                     const seats = { ...P.seats, [side]: { uid: m.uid, name: m.name } };
                     for (const s of opts.sides) if (s.id !== side && seats[s.id] && String(seats[s.id].uid) === m.uid) seats[s.id] = null;
                     writeSeats(seats);
-                    notice(`You took ${label}`);
+                    notice(seat && seat.ai ? `You replaced the AI on ${label}` : `You took ${label}`);
                 } else {
                     notice(`${label} is taken by ${seat.name}`);
                 }
@@ -1124,6 +1282,72 @@
                 if (!mayReset()) return;
                 opts.reset();
                 notice("Game reset");
+            }
+
+            // --- AI player ---
+            const aiName = level => `AI (${level.charAt(0).toUpperCase()}${level.slice(1)})`;
+            const aiSeat = level => ({ uid: AI_UID, name: aiName(level), ai: level });
+            // The one client that plays for the AI: the first human seated, else the lowest uid here.
+            function aiDriver() {
+                const human = opts.sides.map(s => P.seats[s.id]).find(s => s && !s.ai && present(s.uid));
+                if (human) return String(human.uid);
+                const uids = Object.keys(scene.users || {}).map(String);
+                const m = me();
+                if (m && !uids.includes(m.uid)) uids.push(m.uid);
+                return uids.sort()[0] || null;
+            }
+            // VS AI: adds an AI to a free seat (the one the clicker isn't in), then steps through the
+            // levels, then removes it. In a game under way only its seated players (or the host) may.
+            function clickAI() {
+                if (!opts.ai) return;
+                const levels = opts.ai.levels;
+                const m = me();
+                if (!m) return notice("Could not find your user id");
+                const humans = opts.sides.filter(s => P.seats[s.id] && !P.seats[s.id].ai && present(P.seats[s.id].uid));
+                if (!opts.resetFreely() && humans.length > 0 && !humans.some(s => String(P.seats[s.id].uid) === m.uid) && !isHost()) {
+                    return notice("Only the seated players can change the AI");
+                }
+                const aiSide = opts.sides.find(s => isAI(s.id));
+                if (aiSide) {
+                    const next = levels[levels.indexOf(P.seats[aiSide.id].ai) + 1];
+                    writeSeats({ ...P.seats, [aiSide.id]: next ? aiSeat(next) : null });
+                    notice(next ? `AI is now ${next}` : "AI removed");
+                    return;
+                }
+                const mine = opts.sides.find(s => P.seats[s.id] && String(P.seats[s.id].uid) === m.uid);
+                const open = opts.sides.filter(s => s !== mine && (!P.seats[s.id] || free(s.id)));
+                // Seated: the AI takes the other side. Not seated: it takes the last side, so you can go first.
+                const side = mine ? open[0] : open[open.length - 1];
+                if (!side) return notice("No free seat for the AI");
+                writeSeats({ ...P.seats, [side.id]: aiSeat(levels[0]) });
+                notice(`${aiName(levels[0])} took ${side.label}`);
+            }
+            // On the AI's turn the driver waits a moment (so the move is visible), then plays it, unless
+            // something changed meanwhile. Rechecked on every state and every 2 seconds.
+            const AI = { timer: null, pending: null, at: 0 };
+            function checkAI() {
+                if (!opts.ai) return;
+                const side = opts.turn();
+                const seat = side !== null && side !== undefined ? P.seats[side] : null;
+                const m = me();
+                if (!seat || !seat.ai || !m || aiDriver() !== m.uid) {
+                    clearTimeout(AI.timer);
+                    AI.timer = null;
+                    AI.pending = null;
+                    return;
+                }
+                const tag = `${P.lastActionTime}:${side}:${seat.ai}`;
+                // Already moving for this state; try again if our move never came back.
+                if (AI.pending === tag && Date.now() - AI.at < 8000) return;
+                clearTimeout(AI.timer);
+                AI.pending = tag;
+                AI.at = Date.now();
+                AI.timer = setTimeout(() => {
+                    AI.timer = null;
+                    const now = P.seats[side];
+                    if (opts.turn() !== side || !now || !now.ai || `${P.lastActionTime}:${side}:${now.ai}` !== tag) return;
+                    try { opts.ai.play(side, now.ai); } catch (e) { console.error(opts.title + ": AI move failed", e); }
+                }, 700 + Math.random() * 600);
             }
 
             // --- Panel ---
@@ -1138,6 +1362,7 @@
                 const m = me();
                 if (!seat) return `${side.label}: [CLAIM]`;
                 if (m && String(seat.uid) === m.uid) return `${side.label}: YOU [LEAVE]`;
+                if (seat.ai) return `${side.label}: ${seat.name} [TAKE]`;
                 if (!present(seat.uid)) return `${side.label}: Left [TAKE]`;
                 if (idle(side.id)) return `${side.label}: ${seat.name} (idle) [TAKE]`;
                 return `${side.label}: ${seat.name}`;
@@ -1149,6 +1374,10 @@
                     ui.status.text = opts.status();
                     ui.notice.text = P.notice;
                     if (ui.mute) ui.mute.text = sounds.muted ? "UNMUTE" : "MUTE";
+                    if (ui.ai) {
+                        const aiSide = opts.sides.find(s => isAI(s.id));
+                        ui.ai.text = aiSide ? `AI: ${P.seats[aiSide.id].ai.toUpperCase()}` : "VS AI";
+                    }
                     const turn = opts.turn();
                     const m = me();
                     for (const side of opts.sides) {
@@ -1247,6 +1476,7 @@
                     const small = { fontSize: '18px', paddingTop: '8px', paddingBottom: '8px', paddingLeft: '18px', paddingRight: '18px', marginRight: '10px' };
                     await button(actions, "RESET", { backgroundColor: '#c62828', ...small }, clickReset);
                     for (const extra of (opts.buttons || [])) await button(actions, extra.text, { backgroundColor: extra.color || '#1565c0', ...small }, extra.onClick);
+                    const aiBtn = opts.ai ? await button(actions, "VS AI", { backgroundColor: '#6a1b9a', ...small }, clickAI) : null;
                     const mute = await button(actions, sounds.muted ? "UNMUTE" : "MUTE", { backgroundColor: '#37474f', ...small }, () => {
                         sounds.muted = !sounds.muted;
                         try { localStorage.setItem(MUTE_KEY, sounds.muted ? '1' : '0'); } catch (e) { }
@@ -1254,7 +1484,7 @@
                     });
                     const noticeLabel = await label(actions, '', { color: '#ff7043', fontSize: '16px', textAlign: 'right', flexGrow: '1' });
 
-                    P.ui = { obj, status, seatBtns, mute, notice: noticeLabel };
+                    P.ui = { obj, status, seatBtns, mute, ai: aiBtn, notice: noticeLabel };
                     update();
                 })().catch(e => console.warn(opts.title + ": could not build the panel", e)).finally(() => {
                     P.building = null;
@@ -1284,6 +1514,7 @@
             // --- Start ---
             if (config.cullDistance > 0) setInterval(checkDistance, 1000);
             setInterval(update, 10000); // so idle and departed players show up
+            if (opts.ai) setInterval(checkAI, 2000); // a driver who left is replaced; a lost AI move is retried
             scene.On("user-joined", () => update());
             // Frees the seats of a player who leaves. Only one player still here (the lowest uid) writes it.
             scene.On("user-left", e => {
@@ -1301,11 +1532,11 @@
                 writeSeats(seats);
             });
 
-            const api = { build, stamp, load, mayMove, notice, update, clickSeat, clickReset };
+            const api = { build, stamp, load, mayMove, notice, update, clickSeat, clickReset, clickAI };
             // For debugging from the browser console: window.__gamePanels[key].debug()
             (window.__gamePanels = window.__gamePanels || {})[opts.key] = {
                 ...api,
-                debug: () => ({ culled: P.culled, seats: P.seats, lastActionTime: P.lastActionTime, turn: opts.turn(),
+                debug: () => ({ culled: P.culled, seats: P.seats, aiDriver: opts.ai ? aiDriver() : null, lastActionTime: P.lastActionTime, turn: opts.turn(),
                     ui: P.ui && { status: P.ui.status.text, notice: P.ui.notice.text, seats: Object.fromEntries(Object.entries(P.ui.seatBtns).map(([k, b]) => [k, b.text])) } })
             };
             return api;
