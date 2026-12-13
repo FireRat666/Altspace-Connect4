@@ -1264,10 +1264,21 @@
                 P.data = data;
                 P.lastActionTime = data.lastActionTime;
                 P.seenAt = Date.now();
+                // Every write is marked, so we can tell if it never came back from the space: two people
+                // moving at the same moment both write the whole state, and only the last write stays.
+                const writeId = Math.random().toString(36).slice(2, 10);
+                data.writeId = writeId;
+                P.sent = { id: writeId, confirmed: false };
+                clearTimeout(P.sentTimer);
+                P.sentTimer = setTimeout(() => {
+                    if (P.sent && P.sent.id === writeId && !P.sent.confirmed) notice("Your move was lost: someone moved at the same time");
+                    P.sent = null;
+                }, 5000);
                 return data;
             }
             // Call with every game state loaded from the space.
             function load(data) {
+                if (P.sent && data && data.writeId === P.sent.id) P.sent.confirmed = true;
                 P.data = data || null;
                 P.seats = (data && data.seats) || {};
                 const t = (data && data.lastActionTime) || 0;
