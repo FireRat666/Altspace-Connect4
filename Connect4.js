@@ -473,6 +473,11 @@
                     console.log(`Connect4: Column ${c} clicked`);
                     handleColumnClick(c);
                 });
+                // Pointing at a column shows a see-through disc where a piece dropped there would land.
+                // Only the local player sees it. Older app versions don't send pointer events; clicking
+                // still works for them.
+                colObj.On('pointer-enter', () => { hoverCol = c; updateHoverPreview(); });
+                colObj.On('pointer-exit', () => { if (hoverCol === c) { hoverCol = null; updateHoverPreview(); } });
             }
     
             panel = createGamePanel({
@@ -1054,6 +1059,39 @@
             return slot.pos;
         }
 
+        // --- Hover preview (local only) ---
+        let hoverCol = null;
+        let previewDisc = null;
+        let previewMaking = null;
+        async function updateHoverPreview() {
+            if (!state.piecesRoot) return;
+            const g = state.game;
+            let row = -1;
+            if (hoverCol !== null && !g.winner && panel && panel.couldMove(g.currentPlayer)) {
+                for (let r = 0; r < g.rows; r++) if (g.board[r][hoverCol] === 0) { row = r; break; }
+            }
+            if (row < 0) { if (previewDisc) previewDisc.SetActive(false); return; }
+            const col = hoverCol;
+            if (!previewDisc) {
+                previewMaking = previewMaking || (async () => {
+                    const disc = await createBanterObject(state.piecesRoot, BS.GeometryType.CylinderGeometry,
+                        { radius: 0.044, height: 0.022 }, COLORS.empty, null, false, 0.45, 'hover_preview');
+                    disc.GetComponent(BS.ComponentType.Transform).localEulerAngles = new BS.Vector3(90, 0, 0);
+                    return disc;
+                })();
+                previewDisc = await previewMaking;
+                if (hoverCol !== col) return updateHoverPreview(); // the pointer moved on while it was made
+            }
+            previewDisc.GetComponent(BS.ComponentType.Transform).localPosition = state.slots[row][col].pos;
+            const mat = previewDisc.GetComponent(BS.ComponentType.Material ?? BS.ComponentType.BanterMaterial);
+            if (mat) {
+                const colour = hexToVector4(g.currentPlayer === 1 ? COLORS.red : COLORS.yellow);
+                colour.w = 0.45;
+                mat.color = colour;
+            }
+            previewDisc.SetActive(true);
+        }
+
         async function renderVisuals() {
             if (!state.piecesRoot) return;
     
@@ -1120,6 +1158,7 @@
                 }
             }
             await placeLastMoveMarker(lastMovePos(), () => makeLastMoveMarker([[0, 0, 0.017], [0, 0, -0.017]], 0.012, [1, 1, 0.4], COLORS.lastMove));
+            await updateHoverPreview();
         }
     
         async function checkForExistingState() {
@@ -1298,6 +1337,16 @@
             // --- Rules ---
             // True if the local player may move for `side`. Takes over an abandoned seat; otherwise
             // shows a notice and returns false when someone else holds it.
+            // True if the local player could move for `side` now (their seat, a free seat or no seat),
+            // without taking the seat or showing a notice.
+            function couldMove(side) {
+                const seat = P.seats[side];
+                if (!seat) return true;
+                if (seat.ai) return false;
+                const m = me();
+                return !!m && (String(seat.uid) === m.uid || free(side));
+            }
+
             function mayMove(side) {
                 const seat = P.seats[side];
                 if (!seat) return true;
@@ -1600,7 +1649,7 @@
                 writeSeats(seats);
             });
 
-            const api = { build, stamp, load, mayMove, notice, update, clickSeat, clickReset, clickAI };
+            const api = { build, stamp, load, mayMove, couldMove, notice, update, clickSeat, clickReset, clickAI };
             // For debugging from the browser console: window.__gamePanels[key].debug()
             (window.__gamePanels = window.__gamePanels || {})[opts.key] = {
                 ...api,
