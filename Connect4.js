@@ -481,7 +481,7 @@
             }
     
             panel = createGamePanel({
-                onLost: () => updateHoverPreview(), // the seats may be back to what they were
+                onSeats: () => updateHoverPreview(), // a seat change (ours, or one put back) can change who may drop
                 title: "Connect 4",
                 key: `connect4_game_${config.instance}`,
                 root: state.root,
@@ -1033,9 +1033,9 @@
         let lastMoveMaking = null;
         async function makeLastMoveMarker(dots, radius, flatten, colorHex) {
             const root = await new BS.GameObject("LastMoveMarker").Async();
-            await root.SetParent(state.piecesRoot, false);
-            await root.AddComponent(new BS.Transform());
             try {
+                await root.SetParent(state.piecesRoot, false);
+                await root.AddComponent(new BS.Transform());
                 for (let i = 0; i < dots.length; i++) {
                     const dot = await createBanterObject(root, BS.GeometryType.SphereGeometry, { radius }, colorHex,
                         new BS.Vector3(...dots[i]), false, 1.0, `last_move_dot_${i}`);
@@ -1089,7 +1089,13 @@
             clearTimeout(previewRetry);
             previewRetry = null;
             const g = state.game;
-            if (hoverCol === null || g.winner || !panel || !panel.couldMove(g.currentPlayer)) return -1;
+            if (hoverCol === null || g.winner || !panel) return -1;
+            if (!panel.couldMove(g.currentPlayer)) {
+                // Someone else's seat: it may go idle (and so become free) later; check again then.
+                const idleWait = panel.idleIn(g.currentPlayer);
+                if (idleWait < Infinity) previewRetry = setTimeout(updateHoverPreview, idleWait + 50);
+                return -1;
+            }
             const lockLeft = syncLocked() ? 4000 - (Date.now() - (state.syncingSince || 0)) : 0;
             const wait = Math.max(lockLeft, cooldownLeft(g.currentPlayer));
             if (wait > 0) {
@@ -1307,7 +1313,7 @@
         // can click the AI's seat to take it over.
         function createGamePanel(opts) {
             const scene = BS.BanterScene.GetInstance();
-            const P = { seats: {}, lastActionTime: 0, seenAt: 0, data: null, ui: null, building: null, culled: false, notice: '', noticeTimer: null, sent: [], observedSeats: {}, lastSeenKey: null, loadedKey: null };
+            const P = { seats: {}, lastActionTime: 0, seenAt: 0, data: null, ui: null, building: null, culled: false, notice: '', noticeTimer: null, sent: [], obs: { data: null, seats: {}, key: null, seenAt: 0 }, localMoves: [], lostKinds: [], nextKind: null };
             const v3 = a => Array.isArray(a) ? new BS.Vector3(...a) : a;
 
             const me = () => {
@@ -1321,8 +1327,8 @@
             // device's clock from when the last action arrived here, because players' clocks can be minutes
             // apart and lastActionTime comes from whoever wrote it.
             const idle = side => {
-                if (!(config.lockTimeout > 0) || isAI(side) || opts.turn() !== side || !P.lastActionTime) return false;
-                return Date.now() - P.seenAt > config.lockTimeout * 1000;
+                if (!(config.lockTimeout > 0) || isAI(side) || opts.turn() !== side || !P.obs.key) return false;
+                return Date.now() - P.obs.seenAt > config.lockTimeout * 1000;
             };
             const free = side => { const s = P.seats[side]; return !s || !present(s.uid) || idle(side); };
             const isHost = () => {
@@ -1334,84 +1340,121 @@
             };
 
             // --- State ---
+            // Observed: the last state read from the space (P.obs). Pending: our own writes still on their way
+            // (P.sent). They are kept apart: idle times and the AI's turns come only from observed states, and
+            // when a write is lost the observed seats and board are what we go back to.
+            //
+            // A pending write is confirmed when an observed state shows its effect:
+            //  - a seat or VS AI change: the state has the same seat on every side that write changed (whoever
+            //    wrote the state, and whatever happened to the other seats);
+            //  - a move or reset: the state is that write, or a later write of ours that contains it. A write
+            //    contains the pending write it was built on (a seat change made while a move is on its way is
+            //    built on that move), and in games that change their board before writing (opts.optimistic) a
+            //    move contains our earlier moves since the board was last loaded.
+            const isBoardKind = kind => kind === 'move' || kind === 'aimove' || kind === 'reset' || kind === 'dead';
+            const sameSeat = (a, b) => JSON.stringify(a || null) === JSON.stringify(b || null);
+            // The sides whose seat in `seats` differs from the observed seats, with their new seat.
+            function seatChanges(seats) {
+                const changes = {};
+                for (const s of opts.sides) if (!sameSeat((seats || {})[s.id], P.obs.seats[s.id])) changes[s.id] = (seats || {})[s.id] || null;
+                return changes;
+            }
+            const keeps = (changes, seats) => Object.keys(changes).every(k => sameSeat(changes[k], (seats || {})[k]));
             // Adds the seats to an outgoing game state. Call for every state the game writes.
             function stamp(data, kind = 'move') {
-                // Every write is marked, so we can tell if it never came back from the space: two people
-                // writing at the same moment both write the whole state, and only the last write stays.
-                // A write built on P.data (seat and VS AI changes) still carries the writeId of the state it
-                // was built on, so it contains that write's changes and settles it when it comes back.
-                // Moves are built from the game's last loaded state, so they settle only themselves.
+                if (P.nextKind) { kind = P.nextKind; P.nextKind = null; }
+                if (kind === 'move' && ((data.lastMove && data.lastMove.uid === 'ai') || (data.moveBy && data.moveBy.uid === 'ai'))) kind = 'aimove';
                 const builtOn = data.writeId;
                 data.seats = { ...P.seats };
                 data.lastActionTime = Date.now();
-                P.data = data;
-                P.lastActionTime = data.lastActionTime;
-                P.seenAt = Date.now();
                 const writeId = Math.random().toString(36).slice(2, 10);
                 data.writeId = writeId;
-                P.lastSeenKey = writeId; // our own echo isn't a new action
+                P.data = data;
+                const contains = new Set();
                 const base = builtOn ? P.sent.find(w => w.id === builtOn) : null;
-                const covers = base ? [builtOn, ...base.covers] : [];
-                // Seat and VS AI changes still on their way are in P.seats, so any write carries them too: it
-                // settles them when it comes back (but not earlier moves, which it doesn't contain).
-                for (const w of P.sent) if (w.seats && !covers.includes(w.id) && sameSeats(w.seats, data.seats)) covers.push(w.id);
-                if (kind === 'move' && ((data.lastMove && data.lastMove.uid === 'ai') || (data.moveBy && data.moveBy.uid === 'ai'))) kind = 'aimove';
-                const entry = { id: writeId, kind, covers, seats: kind === 'seats' || kind === 'ai' ? { ...data.seats } : null };
-                entry.timer = setTimeout(() => {
-                    const k = P.sent.indexOf(entry);
-                    if (k < 0) return;
-                    P.sent.splice(k, 1);
-                    notice(LOST[kind] || LOST.move);
-                    // Show the seats last seen in the space again (unless a newer write of ours is still on its
-                    // way), so the next click retries the change that didn't land.
-                    if (!P.sent.length) {
-                        P.seats = { ...P.observedSeats };
-                        update();
-                        if (opts.onLost) opts.onLost(); // e.g. put back a board the game changed before the write
-                    }
-                }, 5000);
+                if (base) { contains.add(base.id); for (const id of base.contains) contains.add(id); }
+                if (isBoardKind(kind) && opts.optimistic) for (const id of P.localMoves) contains.add(id);
+                const entry = { id: writeId, kind, contains, changes: seatChanges(data.seats) };
+                entry.kinds = [kind, ...P.sent.filter(w => contains.has(w.id)).map(w => w.kind)];
+                entry.timer = setTimeout(() => lost(entry), 5000);
                 P.sent.push(entry);
+                if (isBoardKind(kind)) P.localMoves.push(writeId);
                 return data;
-            }
-            // True if every side set in `mine` has the same seat in `seats`.
-            function sameSeats(mine, seats) {
-                return Object.keys(mine).every(k => JSON.stringify(mine[k] || null) === JSON.stringify((seats || {})[k] || null));
             }
             const LOST = {
                 move: "Your move didn't go through: someone else wrote at the same moment. Make it again",
                 aimove: "The AI's move didn't go through. It will move again",
+                reset: "The reset didn't go through. Press Reset again",
+                dead: "Marking those stones didn't go through. Click them again",
                 seats: "Your seat change didn't go through. Try again",
                 ai: "The VS AI change didn't go through. Press VS AI again"
             };
-            // Call with every game state loaded from the space.
+            // A write that never showed up in the space within 5 seconds.
+            function lost(entry) {
+                const k = P.sent.indexOf(entry);
+                if (k < 0) return;
+                P.sent.splice(k, 1);
+                // A newer write of ours that contains this one decides for both.
+                if (P.sent.some(w => w.contains.has(entry.id))) return;
+                for (const kind of entry.kinds) if (!P.lostKinds.includes(kind)) P.lostKinds.push(kind);
+                if (!P.sent.length) restoreObserved();
+                else if (!opts.optimistic || !P.sent.some(w => isBoardKind(w.kind))) showLost();
+                // else: the board still shows a move of ours on its way; say so once it is back to a saved state
+            }
+            // Goes back to the last observed state: its seats, its board (opts.onLost), and our write base.
+            function restoreObserved() {
+                P.seats = { ...P.obs.seats };
+                P.data = P.obs.data;
+                P.localMoves = [];
+                update();
+                if (opts.onLost) opts.onLost();
+                if (opts.onSeats) opts.onSeats();
+                showLost();
+            }
+            // One notice for everything lost close together.
+            function showLost() {
+                if (!P.lostKinds.length) return;
+                notice(P.lostKinds.map(k => LOST[k] || LOST.move).join(' / '));
+                P.lostKinds = [];
+            }
+            // Call with every game state loaded from the space (after the game has loaded it).
             function load(data) {
                 const id = data && data.writeId;
                 const hit = id ? P.sent.find(w => w.id === id) : null;
-                if (hit) {
-                    const settled = new Set([hit.id, ...hit.covers]);
-                    for (const w of P.sent) if (settled.has(w.id)) clearTimeout(w.timer);
-                    P.sent = P.sent.filter(w => !settled.has(w.id));
-                }
-                P.data = data || null;
-                P.seats = (data && data.seats) || {};
-                P.observedSeats = { ...P.seats };
+                const done = new Set(hit ? [hit.id, ...hit.contains] : []);
+                for (const w of P.sent) if (!isBoardKind(w.kind) && keeps(w.changes, data && data.seats)) done.add(w.id);
+                for (const w of P.sent) if (done.has(w.id)) clearTimeout(w.timer);
+                P.sent = P.sent.filter(w => !done.has(w.id));
                 const t = (data && data.lastActionTime) || 0;
-                // A different write restarts the idle timer, even with the same lastActionTime; the same write
-                // seen again doesn't.
+                // A different write starts a new idle period, even with the same lastActionTime; the same write
+                // seen again (an echo, or a reload after a lost write) doesn't.
                 const key = id || t;
-                if (key !== P.lastSeenKey) P.seenAt = Date.now();
-                P.lastSeenKey = key;
-                P.loadedKey = key; // the loaded turn, for the AI (stamp doesn't change it)
+                P.obs = { data: data || null, seats: { ...((data && data.seats) || {}) }, key, seenAt: key !== P.obs.key ? Date.now() : P.obs.seenAt };
+                P.data = data || null;
+                P.localMoves = []; // the game's board is this state's now
+                // Seats: the observed ones, with our seat changes still on their way on top.
+                P.seats = { ...P.obs.seats };
+                for (const w of P.sent) Object.assign(P.seats, w.changes);
                 P.lastActionTime = t;
+                if (!P.sent.some(w => isBoardKind(w.kind))) showLost();
                 update();
                 checkAI();
             }
             function writeSeats(seats, kind = 'seats') {
                 P.seats = seats;
-                const base = P.data || opts.getState();
+                // Built on the observed state, unless a move of ours is still on its way (then on that move, so
+                // this write carries it rather than undoing it).
+                const base = (P.sent.some(w => isBoardKind(w.kind)) ? P.data : P.obs.data) || opts.getState();
                 const data = stamp({ ...base, seats }, kind);
                 scene.SetPublicSpaceProps({ [opts.key]: JSON.stringify(data) });
                 update();
+                if (opts.onSeats) opts.onSeats();
+            }
+            // Milliseconds until `side`'s seat counts as idle (Infinity if it never will as things stand).
+            function idleIn(side) {
+                const seat = P.seats[side];
+                if (!seat || seat.ai || !(config.lockTimeout > 0) || opts.turn() !== side || !P.obs.key || !present(seat.uid)) return Infinity;
+                return Math.max(0, config.lockTimeout * 1000 - (Date.now() - P.obs.seenAt));
             }
 
             // --- Rules ---
@@ -1477,7 +1520,9 @@
             }
             function clickReset() {
                 if (!mayReset()) return;
+                P.nextKind = 'reset';
                 opts.reset();
+                P.nextKind = null;
                 notice("Game reset");
             }
 
@@ -1501,7 +1546,7 @@
                 const m = me();
                 if (!m) return notice("Could not find your user id");
                 const humans = opts.sides.filter(s => P.seats[s.id] && !P.seats[s.id].ai && present(P.seats[s.id].uid));
-                if (!opts.resetFreely() && humans.length > 0 && !humans.some(s => String(P.seats[s.id].uid) === m.uid) && !isHost()) {
+                if (!opts.resetFreely() && !humans.some(s => String(P.seats[s.id].uid) === m.uid) && !isHost()) {
                     return notice("Only the seated players can change the AI");
                 }
                 const aiSide = opts.sides.find(s => isAI(s.id));
@@ -1527,13 +1572,13 @@
                 const side = opts.turn();
                 const seat = side !== null && side !== undefined ? P.seats[side] : null;
                 const m = me();
-                if (!seat || !seat.ai || !m || aiDriver() !== m.uid) {
+                if (!seat || !seat.ai || !m || aiDriver() !== m.uid || P.sent.some(w => isBoardKind(w.kind))) { // a board write of ours on its way: wait until it is seen
                     clearTimeout(AI.timer);
                     AI.timer = null;
                     AI.pending = null;
                     return;
                 }
-                const tag = `${P.loadedKey}:${side}:${seat.ai}`;
+                const tag = `${P.obs.key}:${side}:${seat.ai}`;
                 // Already moving for this state; try again if our move never came back.
                 if (AI.pending === tag && Date.now() - AI.at < 8000) return;
                 clearTimeout(AI.timer);
@@ -1542,9 +1587,9 @@
                 AI.timer = setTimeout(() => {
                     AI.timer = null;
                     const now = P.seats[side];
-                    if (opts.turn() !== side || !now || !now.ai || `${P.loadedKey}:${side}:${now.ai}` !== tag) return;
+                    if (opts.turn() !== side || !now || !now.ai || `${P.obs.key}:${side}:${now.ai}` !== tag) return;
                     const driver = me();
-                    if (!driver || aiDriver() !== driver.uid) return; // someone else drives the AI now
+                    if (!driver || aiDriver() !== driver.uid || P.sent.some(w => isBoardKind(w.kind))) return; // someone else drives the AI now, or a write is on its way
                     try { opts.ai.play(side, now.ai); } catch (e) { console.error(opts.title + ": AI move failed", e); }
                 }, 700 + Math.random() * 600);
             }
@@ -1731,7 +1776,7 @@
                 writeSeats(seats);
             });
 
-            const api = { build, stamp, load, mayMove, couldMove, notice, update, clickSeat, clickReset, clickAI };
+            const api = { build, stamp, load, idleIn, mayMove, couldMove, notice, update, clickSeat, clickReset, clickAI };
             // For debugging from the browser console: window.__gamePanels[key].debug()
             (window.__gamePanels = window.__gamePanels || {})[opts.key] = {
                 ...api,
