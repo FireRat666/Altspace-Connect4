@@ -493,7 +493,15 @@
                 turn: () => state.game.winner ? null : state.game.currentPlayer,
                 status: turnStatusText,
                 resetFreely: () => !!state.game.winner || state.game.board.every(r => r.every(c => c === 0)),
-                reset: () => { state.game.reset(); syncState(); },
+                // Writes a fresh board but keeps showing the current one: it clears when the write comes back, so
+                // a reset that is lost leaves nothing unsaved on this board.
+                reset: () => {
+                    const saved = state.game.getState();
+                    state.game.reset();
+                    const fresh = state.game.getState();
+                    state.game.loadState(saved);
+                    syncState(fresh);
+                },
                 getState: () => state.game.getState(),
                 ai: { levels: ['easy', 'medium', 'hard'], play: playAI },
                 position: [0, 0.95, 0],
@@ -546,6 +554,7 @@
     
         async function createBanterObject(parent, type, dims, colorHex, pos, hasCollider = false, opacity = 1.0, cacheBust = null) {
             const obj = await new BS.GameObject("Geo").Async();
+            try {
             await obj.SetParent(parent, false);
     
             let t = await obj.AddComponent(new BS.Transform());
@@ -578,6 +587,11 @@
                 }
                 await obj.AddComponent(new BS.BoxCollider(true, new BS.Vector3(0, 0, 0), colSize));
                 await obj.SetLayer(5);
+            }
+            } catch (e) {
+                // Don't leave a half-built object (and its geometry) behind in the scene.
+                try { obj.Destroy(); } catch (err) { }
+                throw e;
             }
     
             return obj;
@@ -1373,7 +1387,8 @@
                 const contains = new Set();
                 const base = builtOn ? P.sent.find(w => w.id === builtOn) : null;
                 if (base) { contains.add(base.id); for (const id of base.contains) contains.add(id); }
-                if (isBoardKind(kind) && opts.optimistic) for (const id of P.localMoves) contains.add(id);
+                if (isBoardKind(kind) && kind !== 'reset' && opts.optimistic) for (const id of P.localMoves) contains.add(id);
+                if (kind === 'reset') P.localMoves = []; // a reset replaces the board: earlier local moves aren't part of it
                 const entry = { id: writeId, kind, contains, changes: seatChanges(data.seats) };
                 entry.kinds = [kind, ...P.sent.filter(w => contains.has(w.id)).map(w => w.kind)];
                 entry.timer = setTimeout(() => lost(entry), 5000);
@@ -1546,7 +1561,7 @@
                 const m = me();
                 if (!m) return notice("Could not find your user id");
                 const humans = opts.sides.filter(s => P.seats[s.id] && !P.seats[s.id].ai && present(P.seats[s.id].uid));
-                if (!opts.resetFreely() && !humans.some(s => String(P.seats[s.id].uid) === m.uid) && !isHost()) {
+                if (!opts.resetFreely() && humans.length > 0 && !humans.some(s => String(P.seats[s.id].uid) === m.uid) && !isHost()) {
                     return notice("Only the seated players can change the AI");
                 }
                 const aiSide = opts.sides.find(s => isAI(s.id));
@@ -1759,7 +1774,8 @@
             if (config.cullDistance > 0) setInterval(checkDistance, 1000);
             setInterval(update, 10000); // so idle and departed players show up
             if (opts.ai) setInterval(checkAI, 2000); // a driver who left is replaced; a lost AI move is retried
-            scene.On("user-joined", () => update());
+            // Someone coming back can make their held seat theirs again: the drop preview changes too.
+            scene.On("user-joined", () => { update(); if (opts.onSeats) opts.onSeats(); });
             // Frees the seats of a player who leaves. Only one player still here (the lowest uid) writes it.
             scene.On("user-left", e => {
                 const u = e && e.detail;
@@ -1767,6 +1783,8 @@
                 const m = me();
                 if (!left || !m || m.uid === String(left)) return;
                 const held = opts.sides.filter(s => P.seats[s.id] && String(P.seats[s.id].uid) === String(left));
+                // Whoever frees the seat, it may be ours to take now: refresh the drop preview either way.
+                if (opts.onSeats) opts.onSeats();
                 if (held.length === 0) return update();
                 const others = Object.keys(scene.users || {}).map(String).filter(x => x !== String(left));
                 if (!others.includes(m.uid)) others.push(m.uid);
