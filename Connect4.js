@@ -725,8 +725,10 @@
                     // If it finds it is lost against perfect play, it keeps the answer from before it saw
                     // that (the move that looked best), which sets more traps than dragging the game out.
                     deadline = Date.now() + 700;
-                    let answer = rootSearch(b, side, 4);
-                    let hopeful = answer.best > -WIN / 2 ? answer : null;
+                    // On a slow device even depth 4 can run out of time: then any legal column will do.
+                    const first = rootSearch(b, side, 4);
+                    let answer = first || { best: 0, cols: legal };
+                    let hopeful = first && first.best > -WIN / 2 ? first : null;
                     for (let depth = 5; depth <= 42; depth++) {
                         const r = rootSearch(b, side, depth);
                         if (!r) break;
@@ -769,6 +771,7 @@
                 state.isSyncing = true; state.syncingSince = Date.now();
                 if (turnOnCooldown(state.game.currentPlayer)) { state.isSyncing = false; return; }
                 syncState(stampMove(nextState, state.game.currentPlayer));
+                updateHoverPreview(); // hidden while the move is on its way
             }
         }
     
@@ -955,11 +958,15 @@
         }
 
         // True (and shows a notice) if the local user has to wait before moving for `side`.
-        function turnOnCooldown(side) {
+        // Milliseconds until the local player may move for `side` again (0: now). No side effects.
+        function cooldownLeft(side) {
             const m = turnGuard.lastMove;
             const uid = localUid();
-            if (!m || !uid || !(config.turnCooldown > 0) || m.uid !== uid || m.side === side) return false;
-            const left = config.turnCooldown * 1000 - (Date.now() - m.at);
+            if (!m || !uid || !(config.turnCooldown > 0) || m.uid !== uid || m.side === side) return 0;
+            return Math.max(0, config.turnCooldown * 1000 - (Date.now() - m.at));
+        }
+        function turnOnCooldown(side) {
+            const left = cooldownLeft(side);
             if (left <= 0) return false;
             showTurnNotice(`Other player's turn (${Math.ceil(left / 1000)}s)`);
             return true;
@@ -1027,10 +1034,16 @@
             const root = await new BS.GameObject("LastMoveMarker").Async();
             await root.SetParent(state.piecesRoot, false);
             await root.AddComponent(new BS.Transform());
-            for (let i = 0; i < dots.length; i++) {
-                const dot = await createBanterObject(root, BS.GeometryType.SphereGeometry, { radius }, colorHex,
-                    new BS.Vector3(...dots[i]), false, 1.0, `last_move_dot_${i}`);
-                dot.GetComponent(BS.ComponentType.Transform).localScale = new BS.Vector3(...flatten);
+            try {
+                for (let i = 0; i < dots.length; i++) {
+                    const dot = await createBanterObject(root, BS.GeometryType.SphereGeometry, { radius }, colorHex,
+                        new BS.Vector3(...dots[i]), false, 1.0, `last_move_dot_${i}`);
+                    dot.GetComponent(BS.ComponentType.Transform).localScale = new BS.Vector3(...flatten);
+                }
+            } catch (e) {
+                // Remove the half-built marker (and any dots already made) before the caller retries.
+                try { root.Destroy(); } catch (err) { }
+                throw e;
             }
             return root;
         }
@@ -1067,27 +1080,46 @@
         let hoverCol = null;
         let previewDisc = null;
         let previewMaking = null;
+        // The row a piece dropped in the hovered column would land in, or -1 when no preview should
+        // show: the same conditions as a click (whose seat it is, the sync lock, the turn cooldown).
+        // While only the lock or cooldown is in the way, it checks again when they run out.
+        let previewRetry = null;
+        function previewRow() {
+            clearTimeout(previewRetry);
+            previewRetry = null;
+            const g = state.game;
+            if (hoverCol === null || g.winner || !panel || !panel.couldMove(g.currentPlayer)) return -1;
+            const lockLeft = syncLocked() ? 4000 - (Date.now() - (state.syncingSince || 0)) : 0;
+            const wait = Math.max(lockLeft, cooldownLeft(g.currentPlayer));
+            if (wait > 0) {
+                previewRetry = setTimeout(updateHoverPreview, wait + 50);
+                return -1;
+            }
+            for (let r = 0; r < g.rows; r++) if (g.board[r][hoverCol] === 0) return r;
+            return -1;
+        }
         async function updateHoverPreview() {
             if (!state.piecesRoot) return;
             const g = state.game;
-            let row = -1;
-            if (hoverCol !== null && !g.winner && panel && panel.couldMove(g.currentPlayer)) {
-                for (let r = 0; r < g.rows; r++) if (g.board[r][hoverCol] === 0) { row = r; break; }
-            }
+            const row = previewRow();
             if (row < 0) { if (previewDisc) previewDisc.SetActive(false); return; }
-            const col = hoverCol;
             if (!previewDisc) {
                 previewMaking = previewMaking || (async () => {
                     const disc = await createBanterObject(state.piecesRoot, BS.GeometryType.CylinderGeometry,
                         { radius: 0.044, height: 0.022 }, COLORS.empty, null, false, 0.45, 'hover_preview');
-                    disc.GetComponent(BS.ComponentType.Transform).localEulerAngles = new BS.Vector3(90, 0, 0);
+                    try {
+                        disc.GetComponent(BS.ComponentType.Transform).localEulerAngles = new BS.Vector3(90, 0, 0);
+                    } catch (e) {
+                        try { disc.Destroy(); } catch (err) { }
+                        throw e;
+                    }
                     return disc;
                 })();
                 try { previewDisc = await previewMaking; }
                 catch (e) { console.warn("Hover preview failed", e); previewMaking = null; return; }
-                if (hoverCol !== col) return updateHoverPreview(); // the pointer moved on while it was made
+                return updateHoverPreview(); // things may have changed while it was made: check again
             }
-            previewDisc.GetComponent(BS.ComponentType.Transform).localPosition = state.slots[row][col].pos;
+            previewDisc.GetComponent(BS.ComponentType.Transform).localPosition = state.slots[row][hoverCol].pos;
             const mat = previewDisc.GetComponent(BS.ComponentType.Material ?? BS.ComponentType.BanterMaterial);
             if (mat) {
                 const colour = hexToVector4(g.currentPlayer === 1 ? COLORS.red : COLORS.yellow);
@@ -1274,7 +1306,7 @@
         // can click the AI's seat to take it over.
         function createGamePanel(opts) {
             const scene = BS.BanterScene.GetInstance();
-            const P = { seats: {}, lastActionTime: 0, seenAt: 0, data: null, ui: null, building: null, culled: false, notice: '', noticeTimer: null, sent: [] };
+            const P = { seats: {}, lastActionTime: 0, seenAt: 0, data: null, ui: null, building: null, culled: false, notice: '', noticeTimer: null, sent: [], observedSeats: {}, lastSeenKey: null, loadedKey: null };
             const v3 = a => Array.isArray(a) ? new BS.Vector3(...a) : a;
 
             const me = () => {
@@ -1302,44 +1334,67 @@
 
             // --- State ---
             // Adds the seats to an outgoing game state. Call for every state the game writes.
-            function stamp(data) {
+            function stamp(data, kind = 'move') {
+                // Every write is marked, so we can tell if it never came back from the space: two people
+                // writing at the same moment both write the whole state, and only the last write stays.
+                // A write built on P.data (seat and VS AI changes) still carries the writeId of the state it
+                // was built on, so it contains that write's changes and settles it when it comes back.
+                // Moves are built from the game's last loaded state, so they settle only themselves.
+                const builtOn = data.writeId;
                 data.seats = { ...P.seats };
                 data.lastActionTime = Date.now();
                 P.data = data;
                 P.lastActionTime = data.lastActionTime;
                 P.seenAt = Date.now();
-                // Every write is marked, so we can tell if it never came back from the space: two people
-                // moving at the same moment both write the whole state, and only the last write stays.
                 const writeId = Math.random().toString(36).slice(2, 10);
                 data.writeId = writeId;
-                // Each write keeps its own deadline. Seeing a later write of ours also settles the earlier ones,
-                // since each write is built on top of the ones before it.
-                const entry = { id: writeId };
+                P.lastSeenKey = writeId; // our own echo isn't a new action
+                const base = builtOn ? P.sent.find(w => w.id === builtOn) : null;
+                const entry = { id: writeId, kind, covers: base ? [builtOn, ...base.covers] : [] };
                 entry.timer = setTimeout(() => {
                     const k = P.sent.indexOf(entry);
                     if (k < 0) return;
                     P.sent.splice(k, 1);
-                    notice("Your move was lost: someone moved at the same time");
+                    notice(LOST[kind] || LOST.move);
+                    // Show the seats last seen in the space again (unless a newer write of ours is still on its
+                    // way), so the next click retries the change that didn't land.
+                    if (!P.sent.length) { P.seats = { ...P.observedSeats }; update(); }
                 }, 5000);
                 P.sent.push(entry);
                 return data;
             }
+            const LOST = {
+                move: "Your move didn't go through: someone else wrote at the same moment. Try again",
+                seats: "Your seat change didn't go through. Try again",
+                ai: "The VS AI change didn't go through. Press VS AI again"
+            };
             // Call with every game state loaded from the space.
             function load(data) {
-                const confirmed = data ? P.sent.findIndex(w => w.id === data.writeId) : -1;
-                if (confirmed >= 0) for (const w of P.sent.splice(0, confirmed + 1)) clearTimeout(w.timer);
+                const id = data && data.writeId;
+                const hit = id ? P.sent.find(w => w.id === id) : null;
+                if (hit) {
+                    const settled = new Set([hit.id, ...hit.covers]);
+                    for (const w of P.sent) if (settled.has(w.id)) clearTimeout(w.timer);
+                    P.sent = P.sent.filter(w => !settled.has(w.id));
+                }
                 P.data = data || null;
                 P.seats = (data && data.seats) || {};
+                P.observedSeats = { ...P.seats };
                 const t = (data && data.lastActionTime) || 0;
-            if (t !== P.lastActionTime) P.seenAt = Date.now();
-            P.lastActionTime = t;
+                // A different write restarts the idle timer, even with the same lastActionTime; the same write
+                // seen again doesn't.
+                const key = id || t;
+                if (key !== P.lastSeenKey) P.seenAt = Date.now();
+                P.lastSeenKey = key;
+                P.loadedKey = key; // the loaded turn, for the AI (stamp doesn't change it)
+                P.lastActionTime = t;
                 update();
                 checkAI();
             }
-            function writeSeats(seats) {
+            function writeSeats(seats, kind = 'seats') {
                 P.seats = seats;
                 const base = P.data || opts.getState();
-                const data = stamp({ ...base, seats });
+                const data = stamp({ ...base, seats }, kind);
                 scene.SetPublicSpaceProps({ [opts.key]: JSON.stringify(data) });
                 update();
             }
@@ -1437,7 +1492,7 @@
                 const aiSide = opts.sides.find(s => isAI(s.id));
                 if (aiSide) {
                     const next = levels[levels.indexOf(P.seats[aiSide.id].ai) + 1];
-                    writeSeats({ ...P.seats, [aiSide.id]: next ? aiSeat(next) : null });
+                    writeSeats({ ...P.seats, [aiSide.id]: next ? aiSeat(next) : null }, 'ai');
                     notice(next ? `AI is now ${next}` : "AI removed");
                     return;
                 }
@@ -1446,7 +1501,7 @@
                 // Seated: the AI takes the other side. Not seated: it takes the last side, so you can go first.
                 const side = mine ? open[0] : open[open.length - 1];
                 if (!side) return notice("No free seat for the AI");
-                writeSeats({ ...P.seats, [side.id]: aiSeat(levels[0]) });
+                writeSeats({ ...P.seats, [side.id]: aiSeat(levels[0]) }, 'ai');
                 notice(`${aiName(levels[0])} took ${side.label}`);
             }
             // On the AI's turn the driver waits a moment (so the move is visible), then plays it, unless
@@ -1463,7 +1518,7 @@
                     AI.pending = null;
                     return;
                 }
-                const tag = `${P.lastActionTime}:${side}:${seat.ai}`;
+                const tag = `${P.loadedKey}:${side}:${seat.ai}`;
                 // Already moving for this state; try again if our move never came back.
                 if (AI.pending === tag && Date.now() - AI.at < 8000) return;
                 clearTimeout(AI.timer);
@@ -1472,7 +1527,7 @@
                 AI.timer = setTimeout(() => {
                     AI.timer = null;
                     const now = P.seats[side];
-                    if (opts.turn() !== side || !now || !now.ai || `${P.lastActionTime}:${side}:${now.ai}` !== tag) return;
+                    if (opts.turn() !== side || !now || !now.ai || `${P.loadedKey}:${side}:${now.ai}` !== tag) return;
                     const driver = me();
                     if (!driver || aiDriver() !== driver.uid) return; // someone else drives the AI now
                     try { opts.ai.play(side, now.ai); } catch (e) { console.error(opts.title + ": AI move failed", e); }
