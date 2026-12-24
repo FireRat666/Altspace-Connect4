@@ -205,7 +205,9 @@
                 this.currentPlayer = state.currentPlayer;
                 this.winner = state.winner;
                 if (this.winner) {
+                    this.winningCells = []; // (none for a draw)
                     this.checkWin();
+                    this.gameOver = true;
                 } else {
                     this.winningCells = [];
                     this.gameOver = false;
